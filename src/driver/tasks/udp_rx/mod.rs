@@ -55,8 +55,14 @@ struct UdpRx {
 }
 
 impl UdpRx {
-    /// Processes again the held frames of every SSRC whose user is now known.
+    /// Processes again the held frames of every SSRC whose user is now known, bar any which have
+    /// been held for too long.
     async fn release_held_frames(&mut self, interconnect: &Interconnect) {
+        if self.held_frames.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
         let known: Vec<RtpSsrc> = self
             .held_frames
             .keys()
@@ -65,8 +71,10 @@ impl UdpRx {
             .collect();
 
         for ssrc in known {
-            for (_, frame) in self.held_frames.remove(&ssrc).unwrap_or_default() {
-                self.process_udp_message(interconnect, frame).await;
+            for (at, frame) in self.held_frames.remove(&ssrc).unwrap_or_default() {
+                if now.duration_since(at) < HELD_FOR {
+                    self.process_udp_message(interconnect, frame).await;
+                }
             }
         }
     }
@@ -87,11 +95,12 @@ impl UdpRx {
                     let mut pkt = byte_dest.take().unwrap();
                     pkt.truncate(len);
 
+                    // Held frames come before this packet: were it processed first, playout would
+                    // start from it, and discard them as late.
+                    self.release_held_frames(interconnect).await;
                     self.process_udp_message(interconnect, pkt).await;
-
-                    if !self.held_frames.is_empty() {
-                        self.release_held_frames(interconnect).await;
-                    }
+                    // Their user may have become known in the meantime.
+                    self.release_held_frames(interconnect).await;
                 },
                 msg = self.rx.recv_async() => {
                     match msg {
@@ -200,11 +209,14 @@ impl UdpRx {
 
                 // A copy, as received, of a packet from an SSRC whose user is not yet known:
                 // if it is a DAVE frame, it is held and processed again once they are.
+                // The same goes if earlier frames are still held, as the user may become known at
+                // any time: this one must not overtake them.
                 let received = (self.dave_protocol_version.load(Ordering::Relaxed) != 0
-                    && !self
-                        .ssrc_signalling
-                        .ssrc_user_map
-                        .contains_key(&rtp.get_ssrc()))
+                    && (self.held_frames.contains_key(&rtp.get_ssrc())
+                        || !self
+                            .ssrc_signalling
+                            .ssrc_user_map
+                            .contains_key(&rtp.get_ssrc())))
                 .then(|| BytesMut::from(rtp.packet()));
 
                 let mut packet_data = if self.config.decode_mode.should_decrypt() {
@@ -263,7 +275,7 @@ impl UdpRx {
                         // Silently drop encrypted packets if it's not possible to decrypt them for
                         // one reason or another; otherwise there'd be error logs for trying to decode
                         // Opus
-                        let Some(user_id) = self.ssrc_signalling.ssrc_user_map.get(&ssrc) else {
+                        if let Some(received) = received {
                             // A user's first frames may arrive a few milliseconds before the
                             // `Speaking` event naming them: hold these for a while rather than
                             // lose the start of what they say.
@@ -275,9 +287,10 @@ impl UdpRx {
                             {
                                 frames.pop_front();
                             }
-                            if let Some(received) = received {
-                                frames.push_back((now, received));
-                            }
+                            frames.push_back((now, received));
+                            return;
+                        }
+                        let Some(user_id) = self.ssrc_signalling.ssrc_user_map.get(&ssrc) else {
                             return;
                         };
                         let Some(ref mut dave_session) = *self.dave_session.write().unwrap() else {
@@ -422,4 +435,203 @@ pub(crate) async fn runner(
 #[inline]
 fn rtp_valid(packet: &RtpPacket<'_>) -> bool {
     packet.get_version() == RTP_VERSION && packet.get_payload_type() == RTP_PROFILE_TYPE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::crypto::CryptoState;
+    use discortp::rtp::MutableRtpPacket;
+    use serenity_voice_model::id::UserId;
+    use std::num::NonZeroU8;
+
+    const SPEAKER: RtpSsrc = 1;
+    const OTHER_SPEAKER: RtpSsrc = 2;
+    const FIRST_SEQ: u16 = 1000;
+    const FIRST_TS: u32 = 48_000;
+    const BODY_LEN: usize = 20;
+    const MODE: CryptoMode = CryptoMode::Aes256Gcm;
+
+    fn cipher() -> Cipher {
+        MODE.cipher_from_key(&[7u8; 32]).unwrap()
+    }
+
+    /// The `n`th audio packet of `ssrc`, transport-encrypted, looking like a DAVE frame if `dave`.
+    fn datagram(ssrc: RtpSsrc, n: u16, dave: bool) -> BytesMut {
+        let header_len = MutableRtpPacket::minimum_packet_size();
+        let mut bytes = BytesMut::zeroed(header_len + BODY_LEN + MODE.payload_suffix_len());
+
+        let mut rtp = MutableRtpPacket::new(&mut bytes[..]).unwrap();
+        rtp.set_version(RTP_VERSION);
+        rtp.set_payload_type(RTP_PROFILE_TYPE);
+        rtp.set_ssrc(ssrc);
+        rtp.set_sequence((FIRST_SEQ + n).into());
+        rtp.set_timestamp((FIRST_TS + u32::from(n) * MONO_FRAME_SIZE as u32).into());
+        if dave {
+            rtp.payload_mut()[BODY_LEN - DAVE_MAGIC_MARKER.len()..BODY_LEN]
+                .copy_from_slice(&DAVE_MAGIC_MARKER);
+        }
+
+        let len = CryptoState::from(MODE).write_packet_nonce(&mut rtp, BODY_LEN);
+        cipher().encrypt_pkt_in_place(&mut rtp, len).unwrap();
+
+        bytes
+    }
+
+    async fn udp_rx(playout_buffer_length: u8) -> (UdpRx, Interconnect, Receiver<EventMessage>) {
+        let (core, _) = flume::unbounded();
+        let (events, events_rx) = flume::unbounded();
+        let (mixer, _) = flume::unbounded();
+        let (_, rx) = flume::unbounded();
+
+        let state = UdpRx {
+            cipher: cipher(),
+            crypto_mode: MODE,
+            decoder_map: HashMap::new(),
+            config: Config::default()
+                .decode_mode(DecodeMode::Decrypt)
+                .playout_buffer_length(NonZeroU8::new(playout_buffer_length).unwrap()),
+            rx,
+            ssrc_signalling: Arc::default(),
+            udp_socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            dave_session: Arc::default(),
+            dave_protocol_version: Arc::new(AtomicU16::new(davey::DAVE_PROTOCOL_VERSION)),
+            held_frames: HashMap::new(),
+        };
+
+        (
+            state,
+            Interconnect {
+                core,
+                events,
+                mixer,
+            },
+            events_rx,
+        )
+    }
+
+    /// Runs the receive loop: `SPEAKER`'s first frame arrives before they are known, and their
+    /// following ones just after. Returns the order in which their packets are played out.
+    async fn playout_around_speaking(playout_buffer_length: u8, following_dave: bool) -> Vec<u16> {
+        let (mut state, mut interconnect, events) = udp_rx(playout_buffer_length).await;
+        // Keep the config channel open: the loop ends when it closes.
+        let (_config_tx, config_rx) = flume::unbounded();
+        state.rx = config_rx;
+
+        let signalling = state.ssrc_signalling.clone();
+        let dave_version = state.dave_protocol_version.clone();
+        let to = state.udp_socket.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let task = tokio::spawn(async move { state.run(&mut interconnect).await });
+
+        sender
+            .send_to(&datagram(SPEAKER, 0, true), to)
+            .await
+            .unwrap();
+
+        // Once another speaker's packet is seen, the first frame has been received and held.
+        sender
+            .send_to(&datagram(OTHER_SPEAKER, 0, false), to)
+            .await
+            .unwrap();
+        loop {
+            if let EventMessage::FireCoreEvent(CoreContext::RtpPacket(_)) =
+                events.recv_async().await.unwrap()
+            {
+                break;
+            }
+        }
+
+        // There is no DAVE group here to decrypt with: turning DAVE off lets released frames
+        // through as they are, so that only their order is tested.
+        dave_version.store(0, Ordering::Relaxed);
+        signalling.ssrc_user_map.insert(SPEAKER, UserId(1));
+
+        let total = u16::from(playout_buffer_length) + 1;
+        for n in 1..total {
+            sender
+                .send_to(&datagram(SPEAKER, n, following_dave), to)
+                .await
+                .unwrap();
+        }
+
+        let mut played = vec![];
+        let collect = async {
+            while played.last() != Some(&(FIRST_SEQ + total - 1)) {
+                if let EventMessage::FireCoreEvent(CoreContext::VoiceTick(tick)) =
+                    events.recv_async().await.unwrap()
+                {
+                    let packet = tick.speaking.get(&SPEAKER).and_then(|v| v.packet.as_ref());
+                    played.extend(packet.map(|p| p.rtp().get_sequence().0 .0));
+                }
+            }
+        };
+        // Too few packets to fill the buffer also ends the wait.
+        drop(tokio::time::timeout(Duration::from_secs(2), collect).await);
+        task.abort();
+
+        played
+    }
+
+    #[tokio::test]
+    async fn held_frames_play_before_those_following_speaking() {
+        for playout_buffer_length in [1, 5] {
+            for following_dave in [true, false] {
+                let expected: Vec<u16> = (0..=u16::from(playout_buffer_length))
+                    .map(|n| FIRST_SEQ + n)
+                    .collect();
+
+                assert_eq!(
+                    playout_around_speaking(playout_buffer_length, following_dave).await,
+                    expected,
+                    "playout buffer of {playout_buffer_length}, following_dave: {following_dave}",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_queue_behind_those_held_for_their_ssrc() {
+        let (mut state, interconnect, _events) = udp_rx(1).await;
+
+        // `Speaking` lands after the loop last looked for frames to release, but before the
+        // second frame is processed: that one must not overtake the first.
+        state
+            .process_udp_message(&interconnect, datagram(SPEAKER, 0, true))
+            .await;
+        state
+            .ssrc_signalling
+            .ssrc_user_map
+            .insert(SPEAKER, UserId(1));
+        state
+            .process_udp_message(&interconnect, datagram(SPEAKER, 1, true))
+            .await;
+
+        let held: Vec<u16> = state.held_frames[&SPEAKER]
+            .iter()
+            .map(|(_, frame)| RtpPacket::new(frame).unwrap().get_sequence().0 .0)
+            .collect();
+        assert_eq!(held, [FIRST_SEQ, FIRST_SEQ + 1]);
+    }
+
+    #[tokio::test]
+    async fn frames_held_for_too_long_are_not_released() {
+        let (mut state, interconnect, _events) = udp_rx(1).await;
+
+        state
+            .process_udp_message(&interconnect, datagram(SPEAKER, 0, true))
+            .await;
+        state.held_frames.get_mut(&SPEAKER).unwrap()[0].0 -= HELD_FOR;
+
+        state.dave_protocol_version.store(0, Ordering::Relaxed);
+        state
+            .ssrc_signalling
+            .ssrc_user_map
+            .insert(SPEAKER, UserId(1));
+        state.release_held_frames(&interconnect).await;
+
+        assert!(state.held_frames.is_empty());
+        assert!(state.decoder_map.is_empty());
+    }
 }
